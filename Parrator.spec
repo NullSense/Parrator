@@ -3,6 +3,7 @@ import sys
 from PyInstaller.utils.hooks import (
         collect_dynamic_libs,
         collect_data_files,
+        collect_submodules,
 )
 
 block_cipher = None
@@ -14,6 +15,7 @@ datas = [
     ('encoder-model.onnx', '.'),
     ('parrator/resources/icon.png', 'resources'),
     ('parrator/resources/icon.ico', 'resources'),
+    ('parrator/hotkey_manager.py', 'parrator'),
 ] + collect_data_files('onnx_asr')
 
 # Binaries: dynamic libs from onnxruntime
@@ -24,7 +26,18 @@ a = Analysis(
     pathex=['.'],
     binaries=binaries,
     datas=datas,
-    hiddenimports=['onnxruntime.capi._pybind_state'],
+hiddenimports=[
+        'onnxruntime.capi._pybind_state',
+        'pynput',
+        'pynput.keyboard',
+        'parrator.hotkey_manager',
+        'parrator.audio_recorder',
+        'parrator.config',
+        'parrator.transcriber',
+        'parrator.notifications',
+        'parrator.startup',
+        'parrator.tray_app'
+    ],
     hookspath=[],
     runtime_hooks=[],
     excludes=[],
