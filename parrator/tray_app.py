@@ -2,22 +2,24 @@
 Simplified tray application.
 """
 
+import contextlib
 import os
+import subprocess
 import sys
 import threading
 import time
-import subprocess
 from typing import Optional
 
-import pystray
-from PIL import Image
+import pystray  # type: ignore[import-untyped]
+from PIL import Image  # type: ignore[import]
 
+from .audio_recorder import AudioRecorder
 from .config import Config
 from .hotkey_manager import HotkeyManager
-from .audio_recorder import AudioRecorder
-from .transcriber import Transcriber
 from .notifications import NotificationManager
 from .startup import StartupManager
+from .text_refiner import TextRefiner
+from .transcriber import Transcriber
 
 
 class ParratorTrayApp:
@@ -26,13 +28,17 @@ class ParratorTrayApp:
     def __init__(self):
         self.config = Config()
         self.transcriber = Transcriber(self.config)
+        self.transcriber_mandarin: Optional[Transcriber] = None
         self.audio_recorder = AudioRecorder(self.config)
+        self.text_refiner = TextRefiner(self.config)
         self.notification_manager = NotificationManager()
         self.startup_manager = StartupManager()
         self.hotkey_manager: Optional[HotkeyManager] = None
+        self.hotkey_manager_zh: Optional[HotkeyManager] = None
         self.tray_icon: Optional[pystray.Icon] = None
         self.is_recording = False
         self.model_loaded = False
+        self.active_transcriber: Optional[str] = None  # 'en' or 'zh'
 
     def start(self):
         """Start the application."""
@@ -47,9 +53,12 @@ class ParratorTrayApp:
         # Setup hotkeys
         self._setup_hotkeys()
 
-        print(f"Ready! Press {self.config.get('hotkey')} to record")
+        hotkey_label = self.config.get("hotkey")
+        hotkey_label_zh = self.config.get("hotkey_mandarin", "ctrl+alt+m")
+        print(f"Ready! Press {hotkey_label} (EN) or {hotkey_label_zh} (ZH) to record")
 
         # Run tray (this blocks)
+        assert self.tray_icon is not None
         try:
             self.tray_icon.run()
         except KeyboardInterrupt:
@@ -59,6 +68,7 @@ class ParratorTrayApp:
 
     def _load_model_async(self):
         """Load the transcription model in a background thread."""
+
         def load_model():
             if self.transcriber.load_model():
                 self.model_loaded = True
@@ -79,37 +89,48 @@ class ParratorTrayApp:
         except Exception as e:
             print(f"Could not load icon: {e}")
             # Create simple fallback icon
-            image = Image.new('RGB', (64, 64), color='blue')
+            image = Image.new("RGB", (64, 64), color="blue")
 
         # Create menu
         menu = pystray.Menu(
             pystray.MenuItem("Toggle Recording", self._toggle_recording),
+            # Secondary Mandarin toggle via config-only hotkey; keep menu minimal
             pystray.MenuItem("Settings", self._show_settings),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                "Text Refinement",
+                self._toggle_text_refinement,
+                checked=lambda item: self.config.get("text_refinement.enabled", True),
+            ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
                 "Start with System",
                 self._toggle_startup,
-                checked=lambda item: self.startup_manager.is_enabled()
+                checked=lambda item: self.startup_manager.is_enabled(),
             ),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Quit", self._quit_application)
+            pystray.MenuItem("Quit", self._quit_application),
         )
 
-        self.tray_icon = pystray.Icon(
-            "parrator",
-            image,
-            "Parrator - Loading...",
-            menu
-        )
+        self.tray_icon = pystray.Icon("parrator", image, "Parrator - Loading...", menu)
 
     def _setup_hotkeys(self):
         """Setup global hotkeys."""
-        hotkey_combo = self.config.get('hotkey', 'ctrl+shift+;')
-        self.hotkey_manager = HotkeyManager(
-            hotkey_combo, self._toggle_recording)
+        hotkey_combo_en = self.config.get("hotkey", "ctrl+shift+;")
+        self.hotkey_manager = HotkeyManager(hotkey_combo_en, self._toggle_recording)
 
         if not self.hotkey_manager.start():
-            print(f"Could not register hotkey: {hotkey_combo}")
+            print(f"Could not register hotkey: {hotkey_combo_en}")
+
+        if Transcriber.funasr_supported():
+            hotkey_combo_zh = self.config.get("hotkey_mandarin", "ctrl+alt+m")
+            self.hotkey_manager_zh = HotkeyManager(
+                hotkey_combo_zh, self._toggle_recording_mandarin
+            )
+            if not self.hotkey_manager_zh.start():
+                print(f"Could not register mandarin hotkey: {hotkey_combo_zh}")
+        else:
+            print("FunASR dependencies not installed; Mandarin hotkey disabled")
 
     def _toggle_recording(self):
         """Toggle recording state."""
@@ -118,6 +139,33 @@ class ParratorTrayApp:
             return
 
         if not self.is_recording:
+            self.active_transcriber = "en"
+            self._start_recording()
+        else:
+            self._stop_recording()
+
+    def _toggle_recording_mandarin(self):
+        """Toggle recording for Mandarin using FunASR (lazy-load)."""
+        if not Transcriber.funasr_supported():
+            print(
+                "FunASR backend unavailable; install optional dependencies to "
+                "enable Mandarin hotkey"
+            )
+            return
+
+        if self.transcriber_mandarin is None:
+            backend = self.config.get("mandarin_backend", "funasr")
+            model_name = self.config.get("mandarin_model_name", "funasr/paraformer-zh")
+            self.transcriber_mandarin = Transcriber(
+                self.config, backend=backend, model_name=model_name
+            )
+            if not self.transcriber_mandarin.load_model():
+                print("Failed to load Mandarin model")
+                self.transcriber_mandarin = None
+                return
+
+        if not self.is_recording:
+            self.active_transcriber = "zh"
             self._start_recording()
         else:
             self._stop_recording()
@@ -143,12 +191,14 @@ class ParratorTrayApp:
         audio_data = self.audio_recorder.stop_recording()
 
         if audio_data is not None:
-            self._process_audio_async(audio_data)
+            selected = self.active_transcriber or "en"
+            self._process_audio_async(audio_data, transcriber_id=selected)
         else:
             print("No audio data captured")
 
-    def _process_audio_async(self, audio_data):
+    def _process_audio_async(self, audio_data, transcriber_id: str = "en"):
         """Process audio in background thread."""
+
         def process():
             try:
                 # Save temporary audio file
@@ -158,16 +208,17 @@ class ParratorTrayApp:
                     return
 
                 # Transcribe
-                success, text = self.transcriber.transcribe_file(temp_path)
+                if transcriber_id == "zh" and self.transcriber_mandarin is not None:
+                    success, text = self.transcriber_mandarin.transcribe_file(temp_path)
+                else:
+                    success, text = self.transcriber.transcribe_file(temp_path)
 
                 # Cleanup temp file
-                try:
+                with contextlib.suppress(Exception):
                     os.remove(temp_path)
-                except:
-                    pass
 
                 if success and text:
-                    self._handle_transcription_result(text)
+                    self._handle_transcription_result(text, transcriber_id)
                 else:
                     print("Transcription failed")
 
@@ -177,29 +228,53 @@ class ParratorTrayApp:
         thread = threading.Thread(target=process, daemon=True)
         thread.start()
 
-    def _handle_transcription_result(self, text: str):
+    def _handle_transcription_result(self, text: str, transcriber_id: str = "en"):
         """Handle successful transcription."""
         print(f"Transcribed: {text}")
 
+        # Apply text refinement if enabled
+        refined_text = self._refine_transcription(text, transcriber_id)
+
+        if refined_text != text:
+            print(f"Refined: {refined_text}")
+
         # Copy to clipboard
         try:
-            import pyperclip
-            pyperclip.copy(text)
+            import pyperclip  # type: ignore[import-untyped]
+
+            pyperclip.copy(refined_text)
             print("Copied to clipboard")
 
             # Auto-paste if enabled
-            if self.config.get('auto_paste', True):
+            if self.config.get("auto_paste", True):
                 self._auto_paste()
 
         except Exception as e:
             print(f"Clipboard error: {e}")
 
+    def _refine_transcription(self, text: str, transcriber_id: str = "en") -> str:
+        """Refine transcription text using AI models."""
+        try:
+            # Get current ASR model name
+            if transcriber_id == "zh" and self.transcriber_mandarin is not None:
+                asr_model = self.transcriber_mandarin.model_name or ""
+            else:
+                asr_model = self.transcriber.model_name or ""
+
+            # Apply text refinement
+            return self.text_refiner.refine_text(text, asr_model)
+
+        except Exception as e:
+            print(f"Text refinement error: {e}")
+            return text
+
     def _auto_paste(self):
         """Automatically paste from clipboard."""
         try:
-            import pyautogui
+            import pyautogui  # type: ignore[import-untyped]
+
             time.sleep(0.1)
-            pyautogui.hotkey('ctrl', 'v')
+            pyautogui.hotkey("ctrl", "v")
             print("Auto-pasted")
         except Exception as e:
             print(f"Auto-paste failed: {e}")
@@ -233,6 +308,17 @@ class ParratorTrayApp:
         except Exception as e:
             print(f"Could not open settings: {e}")
 
+    def _toggle_text_refinement(self):
+        """Toggle text refinement on/off."""
+        current_state = self.config.get("text_refinement.enabled", True)
+        new_state = not current_state
+        self.config.set("text_refinement.enabled", new_state)
+
+        if new_state:
+            print("Text refinement enabled")
+        else:
+            print("Text refinement disabled")
+
     def _toggle_startup(self):
         """Toggle startup with system."""
         if self.startup_manager.is_enabled():
@@ -250,20 +336,23 @@ class ParratorTrayApp:
         """Quit the application."""
         print("Quitting...")
         self.cleanup()
+        assert self.tray_icon is not None
         self.tray_icon.stop()
 
     def _get_icon_path(self):
         """Get path to tray icon."""
-        if getattr(sys, 'frozen', False):
-            base_path = sys._MEIPASS
+        if getattr(sys, "frozen", False):
+            base_path = sys._MEIPASS  # type: ignore[attr-defined]
         else:
             base_path = os.path.dirname(os.path.abspath(__file__))
 
-        return os.path.join(base_path, 'resources', 'icon.png')
+        return os.path.join(base_path, "resources", "icon.png")
 
     def cleanup(self):
         """Clean up resources."""
         if self.hotkey_manager:
             self.hotkey_manager.stop()
+        if self.hotkey_manager_zh:
+            self.hotkey_manager_zh.stop()
         if self.audio_recorder:
             self.audio_recorder.cleanup()

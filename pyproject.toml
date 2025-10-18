@@ -1,6 +1,6 @@
 [project]
 name = "parrator"
-version = "0.1.0"
+version = "0.2.0"
 description = "Speech to text using Parakeet ONNX models"
 authors = [
     {name = "NullSense matas234@gmail.com"}
@@ -24,9 +24,30 @@ dependencies = [
     "pynput (>=1.8.1,<2.0.0)",
 ]
 
+[tool.poetry.group.textrefinement]
+optional = true
+
+[tool.poetry.group.textrefinement.dependencies]
+transformers = {version = ">=4.43.2,<5.0.0"}
+sentencepiece = {version = ">=0.1.99,<0.2.0"}
+torch = {version = ">=2.4,<2.6", source = "pytorch-cpu"}
+
 [build-system]
 requires = ["poetry-core>=2.0.0,<3.0.0"]
 build-backend = "poetry.core.masonry.api"
+
+[[tool.poetry.source]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+priority = "explicit"
+
+[tool.poetry.group.funasr]
+optional = true
+
+[tool.poetry.group.funasr.dependencies]
+funasr = {version = ">=1.1.0,<2.0.0"}
+modelscope = {version = ">=1.21.0,<2.0.0"}
+torch = {version = ">=2.4,<2.6", source = "pytorch-cpu", markers = "platform_system == 'Windows'"}
 
 [tool.poetry.group.dev.dependencies]
 ruff = "^0.11.11"
